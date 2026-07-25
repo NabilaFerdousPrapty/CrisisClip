@@ -26,9 +26,6 @@ A public Hugging Face repository does not need a token. If the repository is
 private, add the following in Streamlit Community Cloud app settings under
 Secrets:
 
-```toml
-HF_TOKEN = "hf_your_token"
-```
 
 Deploy `app.py` as the entrypoint. After replacing the files, reboot the app so
 Streamlit reinstalls dependencies from `requirements.txt`.
