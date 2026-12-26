@@ -24,6 +24,17 @@ from peft import LoraConfig, get_peft_model
 
 CLIP_MODEL_ID = "openai/clip-vit-base-patch32"
 MAX_TEXT_LEN = 77
+# The main branch has no model.safetensors; this pull-request ref does.
+CLIP_WEIGHTS_REVISION = "refs/pr/15"
+
+
+def _load_clip(model_id=CLIP_MODEL_ID):
+    """Load the base CLIP model from safetensors weights."""
+    return CLIPModel.from_pretrained(
+        model_id,
+        revision=CLIP_WEIGHTS_REVISION,
+        use_safetensors=True,
+    )
 
 
 def _clip_features(output):
@@ -37,6 +48,7 @@ def _clip_features(output):
     if torch.is_tensor(output):
         return output
     return output.pooler_output
+
 
 # ---------------------------------------------------------------------------
 # Label maps (must match training exactly)
@@ -70,7 +82,7 @@ DAMAGE_LABELS = {0: "Severe", 1: "Mild", 2: "None"}
 class MultimodalDisasterClassifier(nn.Module):
     def __init__(self, model_id=CLIP_MODEL_ID, num_classes=2):
         super().__init__()
-        self.clip = CLIPModel.from_pretrained(model_id, use_safetensors=True)
+        self.clip = _load_clip(model_id)
         self.classifier = nn.Sequential(
             nn.Linear(1024, 512),
             nn.BatchNorm1d(512),
@@ -111,7 +123,7 @@ INFORMATIVENESS_LORA_CONFIG = dict(
 class InformativenessLoRAClassifier(nn.Module):
     def __init__(self, model_id=CLIP_MODEL_ID, num_classes=2):
         super().__init__()
-        base_clip = CLIPModel.from_pretrained(model_id, use_safetensors=True)
+        base_clip = _load_clip(model_id)
         lora_cfg = LoraConfig(**INFORMATIVENESS_LORA_CONFIG)
         self.clip = get_peft_model(base_clip, lora_cfg)
         self.classifier = nn.Sequential(
@@ -183,7 +195,7 @@ class HumanitarianVLM(nn.Module):
     def __init__(self, num_classes: int = 5, embed_dim: int = 512, mode: str = "lora"):
         super().__init__()
         self.mode = mode
-        raw_clip = CLIPModel.from_pretrained(CLIP_MODEL_ID, use_safetensors=True)
+        raw_clip = _load_clip()
 
         if mode == "lora":
             lora_cfg = LoraConfig(**HUMANITARIAN_LORA_CONFIG)
@@ -226,7 +238,7 @@ class SymmetricFusion(nn.Module):
 class DamageSeverityClassifier(nn.Module):
     def __init__(self, model_id=CLIP_MODEL_ID, num_classes=3):
         super().__init__()
-        self.clip = CLIPModel.from_pretrained(model_id, use_safetensors=True)
+        self.clip = _load_clip(model_id)
         self.fusion = SymmetricFusion()
         self.classifier = nn.Sequential(
             nn.Linear(1024, 512), nn.BatchNorm1d(512), nn.GELU(),
