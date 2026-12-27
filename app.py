@@ -3,21 +3,22 @@ Crisis-CLIP Streamlit demo.
 
 Pipeline:
   1. User uploads an image + enters social-media-style text.
-  2. Informativeness model gates the rest of the pipeline (matches your
-     CrisisMMD task design: non-informative posts aren't analyzed further,
-     but you can override this in the sidebar for demo purposes).
+  2. Informativeness model gates the rest of the pipeline (overridable in the sidebar).
   3. If informative: humanitarian-category (5-class) and damage-severity
-     (3-class) models run, each with live Grad-CAM + text-token XAI.
+     (3-class) models run, each with Grad-CAM + text-token XAI.
 
 Run with:
     streamlit run app.py
 """
 
+import base64
 import gc
+import html
+import io
 import os
-import time
 import re
 import textwrap
+import time
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -27,29 +28,6 @@ import torch
 from PIL import Image
 from transformers import CLIPProcessor
 
-def clean_social_text(text):
-    text = text.lower()
-
-    # Remove URLs
-    text = re.sub(r"https?://\S+|www\.\S+", " ", text)
-
-    # Remove Twitter/X mentions
-    text = re.sub(r"@\w+", " ", text)
-
-    # Convert hashtags: #earthquake -> earthquake
-    text = re.sub(r"#(\w+)", r"\1", text)
-
-    # Remove common social media prefixes
-    text = re.sub(r"\brt\b", " ", text)
-    
-
-    # Keep letters, numbers, decimal points, and useful punctuation
-    text = re.sub(r"[^a-z0-9\s\.\-]", " ", text)
-
-    # Normalize spaces
-    text = re.sub(r"\s+", " ", text).strip()
-
-    return text
 from models import (
     CLIP_MODEL_ID,
     MAX_TEXT_LEN,
@@ -65,6 +43,16 @@ import style
 
 
 APP_DIR = Path(__file__).resolve().parent
+
+
+def clean_social_text(text):
+    text = text.lower()
+    text = re.sub(r"https?://\S+|www\.\S+", " ", text)   # URLs
+    text = re.sub(r"@\w+", " ", text)                    # mentions
+    text = re.sub(r"#(\w+)", r"\1", text)                # hashtags -> words
+    text = re.sub(r"\brt\b", " ", text)                  # retweet prefix
+    text = re.sub(r"[^a-z0-9\s\.\-]", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
 
 
 # ---------------------------------------------------------------------------
@@ -95,12 +83,7 @@ CHECKPOINT_SOURCE_OPTIONS = (
 
 
 def get_hf_token():
-    """Return an optional Hugging Face token without breaking app startup.
-
-    Public repositories need no token. Streamlit versions differ in the
-    exception raised when no secrets file exists, so secrets access is fully
-    guarded and environment variables remain the first choice.
-    """
+    """Return an optional Hugging Face token without breaking app startup."""
     token = os.getenv("HF_TOKEN") or os.getenv("HUGGINGFACEHUB_API_TOKEN")
     if token:
         return token.strip()
@@ -108,27 +91,13 @@ def get_hf_token():
     try:
         token = st.secrets.get("HF_TOKEN", None)
     except Exception:
-        # Older Streamlit versions may raise StreamlitSecretNotFoundError,
-        # while newer versions may raise FileNotFoundError.
         token = None
 
     return str(token).strip() if token else None
 
 
-def resolve_checkpoint(
-    local_path,
-    repo_id,
-    hub_filename,
-    revision,
-    source_mode,
-    token=None,
-):
-    """Resolve one checkpoint while keeping both local and Hub support.
-
-    The returned path is always a real local filesystem path. For a Hub file,
-    hf_hub_download downloads it once into the Hugging Face cache and returns
-    the cached path. Existing cached files are reused automatically.
-    """
+def resolve_checkpoint(local_path, repo_id, hub_filename, revision, source_mode, token=None):
+    """Return (filesystem path, source description) for one checkpoint."""
     local_path = (local_path or "").strip()
     repo_id = (repo_id or "").strip()
     hub_filename = (hub_filename or "").strip()
@@ -146,9 +115,7 @@ def resolve_checkpoint(
         if not local_candidate:
             raise FileNotFoundError("No local checkpoint path was provided.")
         if not local_candidate.is_file():
-            raise FileNotFoundError(
-                f"Local checkpoint does not exist: {local_candidate}"
-            )
+            raise FileNotFoundError(f"Local checkpoint does not exist: {local_candidate}")
         return str(local_candidate.resolve()), f"Local file: {local_candidate}"
 
     def use_hub():
@@ -193,8 +160,7 @@ def resolve_checkpoint(
                 f"valid local fallback exists. Hub error: {hub_error}"
             ) from hub_error
 
-    # Default deployment behavior: use a local checkpoint when present;
-    # otherwise download the exact file from the Hugging Face repository.
+    # Automatic: local first, otherwise Hub.
     if local_exists:
         return use_local()
 
@@ -208,15 +174,8 @@ def resolve_checkpoint(
         ) from hub_error
 
 
-def resolve_checkpoint_or_stop(
-    stage_name,
-    local_path,
-    repo_id,
-    hub_filename,
-    revision,
-    source_mode,
-    token,
-):
+def resolve_checkpoint_or_stop(stage_name, local_path, repo_id, hub_filename,
+                               revision, source_mode, token):
     """Resolve a checkpoint and show a clear Streamlit error on failure."""
     try:
         resolved_path, source_description = resolve_checkpoint(
@@ -244,7 +203,38 @@ st.markdown(style.CUSTOM_CSS, unsafe_allow_html=True)
 
 
 # ---------------------------------------------------------------------------
-# Cached resources
+# Image display (embedded in the page, so no temporary media URL is needed)
+# ---------------------------------------------------------------------------
+
+def show_image(container, image, caption="", width=None, fmt="JPEG"):
+    img = image.copy()
+    img.thumbnail((1600, 1600))
+    if fmt == "JPEG":
+        img = img.convert("RGB")
+
+    buf = io.BytesIO()
+    img.save(buf, format=fmt)
+    data = base64.b64encode(buf.getvalue()).decode()
+
+    size = f"width:{width}px;max-width:100%;" if width else "width:100%;"
+    container.markdown(
+        f'<figure style="margin:0 0 1rem 0;{size}">'
+        f'<img src="data:image/{fmt.lower()};base64,{data}" style="width:100%;">'
+        f'<figcaption style="text-align:center;color:#8A93A6;">'
+        f'{html.escape(caption)}</figcaption></figure>',
+        unsafe_allow_html=True,
+    )
+
+
+def show_figure(container, fig):
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
+    buf.seek(0)
+    show_image(container, Image.open(buf), fmt="PNG")
+
+
+# ---------------------------------------------------------------------------
+# Models
 # ---------------------------------------------------------------------------
 
 @st.cache_resource(show_spinner=False)
@@ -257,10 +247,9 @@ def get_processor():
     return CLIPProcessor.from_pretrained(CLIP_MODEL_ID)
 
 
+# Full CLIP models are deliberately not cached: each stage is loaded, used and
+# released so three backbones never sit in RAM together.
 def get_informativeness_model(ckpt_path, device):
-    # Do not cache full CLIP models on Community Cloud. Each stage is loaded,
-    # used, and released before the next model to avoid keeping three CLIP
-    # backbones in RAM simultaneously.
     with st.spinner("Loading informativeness model..."):
         return load_informativeness_model(ckpt_path, device)
 
@@ -289,7 +278,7 @@ def release_model(model):
 
 
 # ---------------------------------------------------------------------------
-# Sidebar — checkpoint paths & options
+# Sidebar
 # ---------------------------------------------------------------------------
 
 st.sidebar.markdown("## Model checkpoints")
@@ -304,10 +293,7 @@ checkpoint_source_mode = st.sidebar.selectbox(
     ),
 )
 
-hf_repo_id = st.sidebar.text_input(
-    "Hugging Face repository",
-    HF_REPO_ID_DEFAULT,
-)
+hf_repo_id = st.sidebar.text_input("Hugging Face repository", HF_REPO_ID_DEFAULT)
 hf_revision = st.sidebar.text_input(
     "Hugging Face revision",
     HF_REVISION_DEFAULT,
@@ -316,29 +302,17 @@ hf_revision = st.sidebar.text_input(
 
 st.sidebar.markdown("### Local fallback paths")
 info_ckpt = st.sidebar.text_input(
-    "Informativeness local .pth",
-    LOCAL_CHECKPOINT_DEFAULTS["informativeness"],
+    "Informativeness local .pth", LOCAL_CHECKPOINT_DEFAULTS["informativeness"]
 )
 human_ckpt = st.sidebar.text_input(
-    "Humanitarian local .pth",
-    LOCAL_CHECKPOINT_DEFAULTS["humanitarian"],
+    "Humanitarian local .pth", LOCAL_CHECKPOINT_DEFAULTS["humanitarian"]
 )
 damage_ckpt = st.sidebar.text_input(
-    "Damage severity local .pth",
-    LOCAL_CHECKPOINT_DEFAULTS["damage"],
+    "Damage severity local .pth", LOCAL_CHECKPOINT_DEFAULTS["damage"]
 )
 
 st.sidebar.markdown("### Hugging Face files")
-st.sidebar.code(
-    "\n".join(
-        [
-            HF_CHECKPOINT_FILES["informativeness"],
-            HF_CHECKPOINT_FILES["humanitarian"],
-            HF_CHECKPOINT_FILES["damage"],
-        ]
-    ),
-    language=None,
-)
+st.sidebar.code("\n".join(HF_CHECKPOINT_FILES.values()), language=None)
 
 hf_token = get_hf_token()
 if hf_token:
@@ -363,7 +337,7 @@ st.sidebar.markdown(f'<span class="cc-latency">Device: {device}</span>', unsafe_
 
 
 # ---------------------------------------------------------------------------
-# Header
+# Header and inputs
 # ---------------------------------------------------------------------------
 
 st.markdown(
@@ -390,22 +364,22 @@ st.markdown(
 col_input1, col_input2 = st.columns([1, 1])
 with col_input1:
     uploaded_image = st.file_uploader(
-    "Upload Disaster Image (Visual Evidence)",
-    type=["jpg", "jpeg", "png"]
-)
+        "Upload Disaster Image (Visual Evidence)",
+        type=["jpg", "jpeg", "png"]
+    )
 with col_input2:
     text_input = st.text_area(
-    "Social Media Text (Contextual Evidence)",
-    height=150,
-    placeholder="Example: Streets flooded near downtown, several homes damaged."
-)
+        "Social Media Text (Contextual Evidence)",
+        height=150,
+        placeholder="Example: Streets flooded near downtown, several homes damaged."
+    )
 run_button = st.button(
     "Generate Disaster Intelligence Report",
     type="primary",
     use_container_width=True
 )
 st.markdown(
-"""
+    """
 ### CrisisCLIP-X Decision Pipeline
 
 **Step 1 — Information Filtering**  
@@ -422,6 +396,11 @@ Highlight important image regions and words responsible for the decision.
 """
 )
 
+
+# ---------------------------------------------------------------------------
+# Prediction and explanation helpers
+# ---------------------------------------------------------------------------
+
 def predict(model, ids, mask, pix):
     with torch.no_grad():
         logits = model(ids.unsqueeze(0).to(device), mask.unsqueeze(0).to(device), pix.unsqueeze(0).to(device))
@@ -430,24 +409,11 @@ def predict(model, ids, mask, pix):
     return pred, probs
 
 
-def compute_word_occlusion_support(
-    model,
-    tokenizer,
-    text,
-    ids,
-    mask,
-    pix,
-    target_class,
-    batch_size=16,
-):
+def compute_word_occlusion_support(model, tokenizer, text, ids, mask, pix,
+                                   target_class, batch_size=16):
     """
-    Estimate how much each complete word supports the selected class.
-
-    For each word, remove only that occurrence and recompute the target logit.
-    A positive score means the target logit falls when the word is removed,
-    so the word was supporting the prediction. Punctuation is never treated
-    as a word. This is slower than raw gradient magnitude but much easier to
-    interpret honestly in the plain-language summary.
+    Leave-one-word-out: a positive score means the target logit falls when the
+    word is removed, so the word was supporting the prediction.
     """
     matches = list(re.finditer(r"[a-z0-9]+(?:-[a-z0-9]+)*", text.lower()))
     if not matches:
@@ -485,9 +451,7 @@ def compute_word_occlusion_support(
     effects = (base_logit.detach().cpu() - torch.cat(ablated_logits)).numpy()
     positive = np.clip(effects, 0.0, None)
 
-    # Ignore tiny numerical changes. Keeping only effects that reach at least
-    # 10% of the strongest positive effect prevents near-zero noise from being
-    # described as an influential word.
+    # Drop effects below 10% of the strongest one (noise).
     if positive.size and positive.max() > 1e-8:
         positive[positive < 0.10 * positive.max()] = 0.0
         normalized = positive / (positive.max() + 1e-8)
@@ -498,27 +462,20 @@ def compute_word_occlusion_support(
 
 
 def format_token_label(tok, width=7):
-    """
-    Cleans up a raw CLIP BPE token for display: strips the `</w>`
-    end-of-word marker (it's a tokenizer artifact, not meaningful content)
-    and wraps anything longer than `width` characters onto two lines so
-    labels stay readable at 0-45 degree rotation instead of needing a steep
-    75 degree rotation to avoid overlapping.
-    """
+    """Strip the CLIP `</w>` marker and wrap long tokens onto two lines."""
     clean = tok.replace("</w>", "")
     if not clean:
-        return tok  # fall back to raw token if cleaning empties it out
+        return tok
     wrapped = textwrap.wrap(clean, width=width, break_long_words=True)
     return "\n".join(wrapped[:2]) if wrapped else clean
 
 
 def show_probs(labels_map, probs):
-    """Renders custom Beacon-gradient bars (sorted high to low) instead of st.progress."""
+    """Gradient bars, sorted high to low."""
     order = np.argsort(-probs)
     rows = [(labels_map[idx], float(probs[idx])) for idx in order]
     colors = []
     for _, p in rows:
-        # interpolate along the Beacon gradient by rank confidence
         rgba = style.BEACON_CMAP(0.15 + 0.7 * p)
         colors.append("#%02X%02X%02X" % tuple(int(c * 255) for c in rgba[:3]))
     st.markdown(style.render_prob_bars(rows, colors), unsafe_allow_html=True)
@@ -526,24 +483,13 @@ def show_probs(labels_map, probs):
 
 def plot_token_beeswarm(tokens, contrib_per_dim, activation_per_dim, max_tokens=10):
     """
-    SHAP-beeswarm-style plot for a single (image, text) prediction.
-    Each row = one token. Each dot = one embedding dimension's signed
-    Gradient x Input contribution (x position), colored by that dimension's
-    activation strength — the closest honest analogue to a SHAP summary plot
-    for a single instance, since a true beeswarm needs many samples per
-    feature and here we only have one.
-
-    The x-axis is clipped to the 2nd-98th percentile of the plotted values
-    (with padding) rather than auto-scaling to the full min/max. A single
-    outlier dimension in one token can otherwise stretch the axis so far
-    that every other token's spread collapses to a visually flat line, even
-    though the underlying values are meaningful. Clipping only affects the
-    axis limits — points beyond the range are still drawn, just off-canvas
-    at the edges, so no data is discarded or altered.
+    SHAP-beeswarm-style plot for one prediction. Each row is a token, each dot
+    one embedding dimension's Gradient x Input contribution. The x-axis is
+    limited to the 2nd-98th percentile so outliers don't flatten the plot.
     """
     total_abs = np.abs(contrib_per_dim).sum(axis=1)
     order = np.argsort(-total_abs)[:max_tokens]
-    order = order[::-1]  # most important token ends up at the top
+    order = order[::-1]  # most important token on top
 
     fig, ax = plt.subplots(figsize=(7, max(2.5, 0.45 * len(order))))
     norm = plt.Normalize(vmin=np.percentile(activation_per_dim, 5), vmax=np.percentile(activation_per_dim, 95))
@@ -558,8 +504,6 @@ def plot_token_beeswarm(tokens, contrib_per_dim, activation_per_dim, max_tokens=
         ax.scatter(x, np.full_like(x, row) + jitter, c=c, cmap=cmap, norm=norm, s=12, alpha=0.75, linewidths=0)
         plotted_x.append(x)
 
-    # Percentile-based x-limits so one outlier dimension doesn't flatten the
-    # rest of the swarm visually.
     all_plotted_x = np.concatenate(plotted_x) if plotted_x else np.array([0.0])
     lo, hi = np.percentile(all_plotted_x, [2, 98])
     if hi <= lo:
@@ -592,12 +536,7 @@ def plot_token_beeswarm(tokens, contrib_per_dim, activation_per_dim, max_tokens=
 
 
 def show_xai_panel(model, tokenizer, cleaned_text, ids, mask, pix, pil_image, pred_class, container):
-    """
-    Renders the Grad-CAM + token-attribution panel for one stage, and
-    returns the raw `compute_explanations` result dict so the caller can
-    stash it for cross-stage comparison (see the divergence check after
-    stage 3 below).
-    """
+    """Render Grad-CAM + token attribution and return the explanation dict."""
     result = compute_explanations(model, tokenizer, ids, mask, pix, device, target_class=pred_class)
     grid = result["grid"]
     tokens = result["tokens"]
@@ -605,26 +544,15 @@ def show_xai_panel(model, tokenizer, cleaned_text, ids, mask, pix, pil_image, pr
     contrib_per_dim = result["contrib_per_dim"]
     activation_per_dim = result["activation_per_dim"]
 
-    overlay = overlay_saliency(pil_image, grid)  # jet default -> real heatmap colors, not the brand palette
-    # container.code(
-    #     f"grid shape        : {grid.shape}\n"
-    #     f"grid min/max/std  : {grid.min():.6f} / {grid.max():.6f} / {grid.std():.6f}\n"
-    #     f"pred_class        : {pred_class}\n"
-    #     f"probs             : {result['probs']}\n"
-    #     f"import path       : {compute_explanations.__module__} -> {compute_explanations.__code__.co_filename}\n"
-    # )
+    overlay = overlay_saliency(pil_image, grid)
     container.markdown(
         '<div class="cc-eyebrow" style="margin-top:0.5rem;">WHY THIS PREDICTION</div>',
         unsafe_allow_html=True,
     )
 
-    container.image(overlay, caption="Grad-CAM — image regions driving the prediction", use_container_width=True)
+    show_image(container, overlay, "Grad-CAM — image regions driving the prediction")
 
-    # Cap to the top-N most important tokens rather than plotting the whole
-    # sequence (which can be 30-40+ tokens for a full caption). Uncapped, the
-    # figure width (scaled per-token) balloons far past the fixed height,
-    # producing an extreme aspect ratio that gets squashed when scaled to
-    # fit the container width.
+    # Show at most the 15 most important tokens, in sentence order.
     MAX_BAR_TOKENS = 15
     if len(tokens) > MAX_BAR_TOKENS:
         keep_idx = np.sort(np.argsort(-importance)[:MAX_BAR_TOKENS])
@@ -637,12 +565,9 @@ def show_xai_panel(model, tokenizer, cleaned_text, ids, mask, pix, pil_image, pr
     bar_colors = [style.BEACON_CMAP(0.15 + 0.75 * v) for v in display_importance]
     ax.bar(range(len(display_tokens)), display_importance, color=bar_colors)
     ax.set_xticks(range(len(display_tokens)))
-    ax.set_xticklabels([])  # hide default single-row labels; drawn manually below, staggered
+    ax.set_xticklabels([])
 
-    # Draw labels in two staggered rows (even index near the axis, odd index
-    # further below) instead of one crowded row. This is what actually
-    # prevents overlap for short adjacent tokens — word-wrapping alone only
-    # helps long tokens, and rotation alone still collides at this density.
+    # Labels in two staggered rows to avoid overlap.
     for i, tok in enumerate(display_tokens):
         label = format_token_label(tok, width=10).replace("\n", "")
         y_offset = -0.05 if i % 2 == 0 else -0.16
@@ -662,20 +587,15 @@ def show_xai_panel(model, tokenizer, cleaned_text, ids, mask, pix, pil_image, pr
     ax.set_ylim(0, 1.05)
     style.apply_chart_style(fig, ax)
     fig.tight_layout()
-    fig.subplots_adjust(bottom=0.32)  # must come AFTER tight_layout, which would otherwise reset it
-    container.pyplot(fig, use_container_width=True)
+    fig.subplots_adjust(bottom=0.32)  # must come after tight_layout
+    show_figure(container, fig)
     plt.close(fig)
 
-    # SHAP-beeswarm-style view of the same text attribution, full width
     beeswarm_fig = plot_token_beeswarm(tokens, contrib_per_dim, activation_per_dim)
-    container.pyplot(beeswarm_fig, use_container_width=True)
+    show_figure(container, beeswarm_fig)
     plt.close(beeswarm_fig)
 
-    # Plain-language summary uses leave-one-word-out occlusion rather than the
-    # gradient-norm chart. Gradient magnitude measures sensitivity and can rank
-    # punctuation or words that oppose the class; occlusion answers the more
-    # intuitive question: "Which words made this predicted-class logit higher?"
-    support_words, support_scores, raw_effects = compute_word_occlusion_support(
+    support_words, support_scores, _ = compute_word_occlusion_support(
         model=model,
         tokenizer=tokenizer,
         text=cleaned_text,
@@ -704,21 +624,7 @@ def show_xai_panel(model, tokenizer, cleaned_text, ids, mask, pix, pil_image, pr
 
 
 def show_divergence_check(stage_results, container):
-    """
-    Small diagnostic panel: compares the token-importance vectors across
-    whichever stages ran (informativeness / humanitarian / damage) using
-    cosine similarity, so you can directly verify the three stages produce
-    genuinely different attributions rather than eyeballing separate plots.
-
-    stage_results: dict like {"Informativeness": result, "Humanitarian": result, ...}
-    where each result is a dict returned by compute_explanations (must share
-    the same `tokens`, since all stages run on the same input encoding).
-
-    Similarity near 1.0 for a pair means their importance vectors are nearly
-    identical — worth double-checking that those two stages are really
-    loading different checkpoints. Lower values indicate the stages are
-    genuinely attending to different words for their predictions.
-    """
+    """Cosine similarity of token importance between stages."""
     names = list(stage_results.keys())
     if len(names) < 2:
         return
@@ -759,6 +665,10 @@ def show_divergence_check(stage_results, container):
     )
 
 
+# ---------------------------------------------------------------------------
+# Run
+# ---------------------------------------------------------------------------
+
 if run_button:
     if uploaded_image is None or not text_input.strip():
         st.warning("Please provide both an image and some text.")
@@ -784,11 +694,11 @@ if run_button:
     mask = encoding["attention_mask"].squeeze(0)
     pix = encoding["pixel_values"].squeeze(0)
 
-    st.image(pil_image, caption="Input image", width=320)
+    show_image(st, pil_image, "Input image", width=320)
 
     stage_results = {}
 
-    # --- Stage 1: Informativeness -------------------------------------------------
+    # --- Stage 1: Informativeness ---
     resolved_info_ckpt = resolve_checkpoint_or_stop(
         stage_name="Informativeness",
         local_path=info_ckpt,
@@ -801,10 +711,7 @@ if run_button:
     try:
         info_model = get_informativeness_model(resolved_info_ckpt, device)
     except Exception as e:
-        st.error(
-            f"Could not load informativeness checkpoint at "
-            f"`{resolved_info_ckpt}`: {e}"
-        )
+        st.error(f"Could not load informativeness checkpoint at `{resolved_info_ckpt}`: {e}")
         st.stop()
 
     info_pred, info_probs = predict(info_model, ids, mask, pix)
@@ -828,7 +735,7 @@ if run_button:
         st.markdown(f'<span class="cc-latency">Total latency: {(time.time() - t0)*1000:.0f} ms</span>', unsafe_allow_html=True)
         st.stop()
 
-    # --- Stage 2: Humanitarian category ---------------------------------------
+    # --- Stage 2: Humanitarian category ---
     resolved_human_ckpt = resolve_checkpoint_or_stop(
         stage_name="Humanitarian-category",
         local_path=human_ckpt,
@@ -841,14 +748,11 @@ if run_button:
     try:
         human_model = get_humanitarian_model(resolved_human_ckpt, device)
     except Exception as e:
-        st.error(
-            f"Could not load humanitarian checkpoint at "
-            f"`{resolved_human_ckpt}`: {e}"
-        )
+        st.error(f"Could not load humanitarian checkpoint at `{resolved_human_ckpt}`: {e}")
         st.stop()
 
     human_pred, human_probs = predict(human_model, ids, mask, pix)
-    not_humanitarian_idx = 2  # "Not Humanitarian" class index
+    not_humanitarian_idx = 2
     human_severity = 0.15 if human_pred == not_humanitarian_idx else 0.55
     st.markdown(style.card_open("STAGE 2 / 3", "Humanitarian Category", style.result_color(human_severity)), unsafe_allow_html=True)
     show_probs(HUMANITARIAN_LABELS, human_probs)
@@ -858,7 +762,7 @@ if run_button:
 
     human_model = release_model(human_model)
 
-    # --- Stage 3: Damage severity ----------------------------------------------
+    # --- Stage 3: Damage severity ---
     resolved_damage_ckpt = resolve_checkpoint_or_stop(
         stage_name="Damage-severity",
         local_path=damage_ckpt,
@@ -871,10 +775,7 @@ if run_button:
     try:
         damage_model = get_damage_model(resolved_damage_ckpt, device)
     except Exception as e:
-        st.error(
-            f"Could not load damage-severity checkpoint at "
-            f"`{resolved_damage_ckpt}`: {e}"
-        )
+        st.error(f"Could not load damage-severity checkpoint at `{resolved_damage_ckpt}`: {e}")
         st.stop()
 
     damage_pred, damage_probs = predict(damage_model, ids, mask, pix)
